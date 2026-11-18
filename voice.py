@@ -123,11 +123,16 @@ def wav_destination(output: Path | None = None) -> Path:
     return destination
 
 
+class DurationExceeded(ValueError):
+    """Generated audio exceeded the caller's duration budget."""
+
+
 def write_wav(
     destination: Path,
     sample_rate: int,
     chunks: list[str],
     generate: Callable[[str], Iterable["GenerationResult"]],
+    max_ms: int | None = None,
 ) -> AudioFile:
     import numpy as np
 
@@ -145,6 +150,8 @@ def write_wav(
                     if not np.isfinite(samples).all():
                         raise RuntimeError("Модель вернула некорректные аудиоданные.")
                     pcm = np.rint(np.clip(samples, -1.0, 1.0) * 32767).astype("<i2")
+                    if max_ms is not None and (wav.getnframes() + len(pcm)) * 1000 > max_ms * sample_rate:
+                        raise DurationExceeded
                     wav.writeframesraw(pcm.tobytes())
                 if wav.getnframes() == before:
                     raise RuntimeError("Модель не сгенерировала аудио для фрагмента текста.")
@@ -165,6 +172,8 @@ def synthesize(
     voice: str = DEFAULT_VOICE,
     language: str = DEFAULT_LANGUAGE,
     output: Path | None = None,
+    *,
+    max_ms: int | None = None,
 ) -> AudioResult:
     chunks = split_text(text)
     if not chunks:
@@ -178,7 +187,7 @@ def synthesize(
     destination = wav_destination(output)
     model = load_model()
     generate = partial(model.generate_custom_voice, speaker=voice, language=language)
-    return {**write_wav(destination, model.sample_rate, chunks, generate), "voice": voice, "language": language}
+    return {**write_wav(destination, model.sample_rate, chunks, generate, max_ms), "voice": voice, "language": language}
 
 
 def synthesize_voxcpm2(
@@ -188,6 +197,7 @@ def synthesize_voxcpm2(
     instruct: str | None = None,
     *,
     output: Path | None = None,
+    max_ms: int | None = None,
 ) -> VoxCPM2Result:
     chunks = split_text(text)
     if not chunks:
@@ -224,7 +234,7 @@ def synthesize_voxcpm2(
                 reference_audio = result.audio[:model.sample_rate * 8]
             yield result
 
-    return {**write_wav(destination, model.sample_rate, chunks, generate), "model": VOXCPM2_MODEL_ID}
+    return {**write_wav(destination, model.sample_rate, chunks, generate, max_ms), "model": VOXCPM2_MODEL_ID}
 
 
 def main() -> None:
