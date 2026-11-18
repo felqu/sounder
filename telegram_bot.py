@@ -6,7 +6,6 @@ import logging
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import NAMESPACE_URL, uuid5
@@ -15,9 +14,10 @@ from dotenv import load_dotenv
 from telegram import Message
 from telegram.constants import FileSizeLimit
 from telegram.error import BadRequest, Forbidden
-from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
+from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
 from billing import DEFAULT_DB, InputError, Store
+from bot_menu import BotMenu, MAIN, SAMPLE_PROMPT
 from bot_media import run_job, speech_text
 from sqs_rpc import MAX_OUTPUT, SqsRpc, correlation
 from voice import PROJECT
@@ -29,11 +29,8 @@ HELP = (
     "Чтобы озвучить текст своим голосом, нажмите /clone. "
     "Вернуться к обычному голосу можно командой /speak.\n\nТарифы — /plans, баланс — /balance, выбор голоса — /voice."
 )
-SAMPLE_PROMPT = (
-    "Запишите 5–15 секунд своим голосом или пришлите аудиофайл с чистой речью. "
-    "Затем я попрошу текст для озвучки."
-)
 COMMANDS = [
+    ("menu", "Открыть главное меню"),
     ("plans", "Условия тарифов"),
     ("plan", "Выбрать free, credits или subscription"),
     ("balance", "Баланс, тариф и срок подписки"),
@@ -78,19 +75,10 @@ async def download(context: ContextTypes.DEFAULT_TYPE, file_id: str, destination
     await file.download_to_drive(destination, read_timeout=120)
 
 
-PLANS = (
-    "Бесплатно — ежедневно 2 обычные озвучки и 2 расшифровки, до 30 с каждая. "
-    "Три голоса, стандартная скорость.\n"
-    "Кредиты — 10 за каждые начатые 90 с озвучки или субтитров, либо 60 с клонирования.\n"
-    "Подписка на месяц — ежедневно по 10 мин обычной озвучки и субтитров, 5 мин клонирования.\n"
-    "Платные тарифы открывают все стандартные голоса. Сутки считаются по UTC.\n"
-    "Выбор тарифа: /plan free, /plan credits, /plan subscription. Тестовая покупка — /buy."
-)
-
-
 class VoiceBot:
     def __init__(self, store, worker, rpc, text_limit, timeout):
         self.store = store
+        self.menu = BotMenu(store)
         self.worker = worker
         self.rpc = rpc
         self.text_limit = text_limit
@@ -120,55 +108,53 @@ class VoiceBot:
         uid = message.chat_id
         cmd = message.text.split()[0].split("@")[0].lower()
         arg = " ".join(context.args)
+        if cmd in {"/start", "/menu"}:
+            if cmd == "/start":
+                self.store.mode(uid)
+            await self.menu.home(message)
+            return
+        screens = {"/speak": "speech", "/subtitles": "subs", "/clone": "clone", "/plans": "plans",
+                   "/balance": "account", "/plan": "tariffs", "/voice": "voices", "/buy": "shop", "/promo": "promo"}
+        if not arg or cmd in {"/speak", "/subtitles", "/clone", "/plans", "/balance"}:
+            if cmd in {"/speak", "/subtitles"}:
+                self.store.mode(uid)
+            await self.menu.show(message, screens[cmd], replace_sample=cmd == "/clone")
+            return
         try:
-            if cmd == "/plans":
-                reply = PLANS
-            elif cmd == "/balance":
-                account, balance = self.store.profile(uid)
-                until = datetime.fromtimestamp(account["until_ts"], UTC).strftime("%d.%m.%Y %H:%M UTC")
-                reply = (f"Кредиты: {balance}. Тариф: {account['plan']}. Голос: {account['voice']}. "
-                         f"Скидка: {account['discount']}%.")
-                if account["until_ts"]:
-                    reply += f" Подписка до {until}."
-            elif cmd in {"/plan", "/voice"}:
+            if cmd in {"/plan", "/voice"}:
                 self.store.select(uid, cmd[1:], arg.lower())
                 reply = f"Выбран тариф {arg}." if cmd == "/plan" else f"Выбран голос {arg}."
             elif cmd == "/promo":
                 reply = self.store.redeem(uid, arg)
-            elif cmd == "/buy":
-                price = self.store.purchase(uid, f"buy:{uid}:{message.message_id}", arg.lower())
-                reply = f"Тестовая покупка выполнена за {price} тестовых единиц. Баланс и тариф — /balance."
-            elif cmd == "/clone":
-                account, balance = self.store.profile(uid)
-                if account["plan"] == "free" or (account["plan"] == "credits" and balance < 10):
-                    raise InputError("Для клонирования выберите платный тариф с доступными минутами. См. /plans.")
-                if account["plan"] == "subscription" and account["until_ts"] <= time.time():
-                    raise InputError("Подписка закончилась. Продлите её через /buy month.")
-                self.store.mode(uid, clone=True)
-                reply = SAMPLE_PROMPT
             else:
-                self.store.mode(uid)
-                reply = {"/subtitles": "Пришлите MP4 или MOV до 20 МБ для создания SRT.",
-                         "/speak": "Пришлите текст или файл .txt в UTF-8 для озвучки."}.get(cmd, HELP)
+                price = self.store.purchase(uid, f"buy:{uid}:{message.message_id}", arg.lower())
+                reply = f"Тестовая покупка выполнена за {price} тестовых единиц."
+            await self.menu.home(message, reply)
         except InputError as error:
-            reply = str(error)
-        await message.reply_text(reply)
+            await self.menu.show(message, screens[cmd], notice=str(error))
 
     async def receive(self, update, context):
         message = update.message
         uid = message.chat_id
+        screen, _ = self.store.dialog(uid)
+        if await self.menu.input(message, screen):
+            return
         media = message.voice or message.audio or message.video or message.document
         kind = content_kind(message)
         try:
             if media:
                 check_size(media.file_size)
             account, _ = self.store.profile(uid)
-            sample = account["sample"]
+            if screen == "subs" and kind != "video":
+                raise InputError("Пришлите видео MP4 или MOV. Для озвучки выберите «Озвучить».")
+            if screen in {"speech", "clone"} and kind == "video":
+                raise InputError("Для работы с видео выберите «Субтитры».")
+            sample = account["sample"] if account["clone_mode"] else None
             if account["clone_mode"] and sample is None:
                 if kind != "sample":
                     raise InputError(SAMPLE_PROMPT)
                 self.store.mode(uid, clone=True, sample=media.file_id)
-                await message.reply_text("Образец принят. Пришлите текст или .txt для озвучки своим голосом.")
+                await self.menu.show(message, "clone", notice="Образец принят.")
                 return
             if kind not in {"text", "video"}:
                 raise InputError(HELP)
@@ -182,7 +168,8 @@ class VoiceBot:
 
     async def process(self, job, message, context, media, sample):
         try:
-            await message.reply_text("Готовлю субтитры…" if job["service"] == "subtitles" else "Готовлю озвучку…")
+            status = "Готовлю субтитры…" if job["service"] == "subtitles" else "Готовлю озвучку…"
+            await message.reply_text(status, reply_markup=MAIN)
             async with self.slot:
                 with TemporaryDirectory(prefix="telegram-voice-") as tmp:
                     folder = Path(tmp)
@@ -315,8 +302,9 @@ def main() -> None:
         app = Application.builder().token(token).post_init(bot.start).post_stop(bot.stop).build()
         private = filters.ChatType.PRIVATE
         app.add_handler(CommandHandler([name for name, _ in COMMANDS], bot.command, filters=private))
+        app.add_handler(CallbackQueryHandler(bot.menu.callback, pattern=r"^nav:[0-9a-f]{16}:[a-z_.]+$"))
         app.add_handler(MessageHandler(private & ~filters.COMMAND, bot.receive))
-        app.run_polling(allowed_updates=["message"])
+        app.run_polling(allowed_updates=["message", "callback_query"])
 
 
 if __name__ == "__main__":

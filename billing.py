@@ -12,6 +12,7 @@ from voice import DEFAULT_VOICE, PROJECT, VOICES
 FREE_VOICES = VOICES[:3]
 BLOCK_MS = {"speech": 90_000, "subtitles": 90_000, "clone": 60_000}
 DAILY_MS = {"speech": 600_000, "subtitles": 600_000, "clone": 300_000}
+PRODUCT_PRICES = {"credits": 100, "month": 300}
 DEFAULT_DB = PROJECT / "data" / "bot.sqlite3"
 
 
@@ -34,6 +35,9 @@ class Store:
                     uid INTEGER PRIMARY KEY, plan TEXT DEFAULT 'free', until_ts INTEGER DEFAULT 0,
                     discount INTEGER DEFAULT 0, voice TEXT DEFAULT 'vivian', clone_mode INTEGER DEFAULT 0,
                     sample TEXT
+                );
+                CREATE TABLE IF NOT EXISTS dialogs (
+                    uid INTEGER PRIMARY KEY, screen TEXT NOT NULL, revision TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS ledger (
                     operation TEXT PRIMARY KEY, uid INTEGER NOT NULL, credits INTEGER NOT NULL
@@ -83,10 +87,23 @@ class Store:
         with self.transaction() as db:
             return dict(self.account(db, uid)), self.balance(db, uid)
 
+    def dialog(self, uid):
+        with self.transaction() as db:
+            row = db.execute("SELECT screen, revision FROM dialogs WHERE uid=?", (uid,)).fetchone()
+            return tuple(row) if row else ("home", "")
+
+    def set_dialog(self, uid, screen, revision):
+        with self.transaction() as db:
+            db.execute("INSERT OR REPLACE INTO dialogs VALUES (?,?,?)", (uid, screen, revision))
+
     def mode(self, uid, clone=False, sample=None):
         with self.transaction() as db:
             self.account(db, uid)
             db.execute("UPDATE accounts SET clone_mode=?, sample=? WHERE uid=?", (clone, sample, uid))
+
+    def use_standard_voice(self, uid):
+        with self.transaction() as db:
+            db.execute("UPDATE accounts SET clone_mode=0 WHERE uid=? AND clone_mode=1", (uid,))
 
     def select(self, uid, field, value):
         with self.transaction() as db:
@@ -96,13 +113,13 @@ class Store:
                     raise InputError("Выберите /plan free, /plan credits или /plan subscription.")
                 if value == "subscription" and a["until_ts"] <= datetime.now(UTC).timestamp():
                     raise InputError("Подписка не активна. Тестовая покупка — /buy month.")
-                db.execute("UPDATE accounts SET plan=?, voice=?, clone_mode=0, sample=NULL WHERE uid=?",
+                db.execute("UPDATE accounts SET plan=?, voice=?, clone_mode=0 WHERE uid=?",
                            (value, DEFAULT_VOICE if value == "free" else a["voice"], uid))
             elif field == "voice":
                 allowed = FREE_VOICES if a["plan"] == "free" else VOICES
                 if value not in allowed:
                     raise InputError("Доступные голоса для /voice — " + ", ".join(allowed))
-                db.execute("UPDATE accounts SET voice=?, clone_mode=0, sample=NULL WHERE uid=?", (value, uid))
+                db.execute("UPDATE accounts SET voice=?, clone_mode=0 WHERE uid=?", (value, uid))
             else:
                 raise ValueError(field)
 
@@ -111,6 +128,10 @@ class Store:
         start = max(datetime.now(UTC), datetime.fromtimestamp(until_ts, UTC))
         end = month_later(start) if days is None else start + timedelta(days=days)
         db.execute("UPDATE accounts SET until_ts=?, plan='subscription' WHERE uid=?", (int(end.timestamp()), uid))
+
+    @staticmethod
+    def price(product, discount):
+        return PRODUCT_PRICES[product] * (100 - discount) // 100
 
     def purchase(self, uid, operation, product):
         if product not in {"credits", "month"}:
@@ -121,8 +142,7 @@ class Store:
             previous = db.execute("SELECT price FROM purchases WHERE operation=?", (operation,)).fetchone()
             if previous:
                 return previous["price"]
-            base = 100 if product == "credits" else 300
-            price = base * (100 - a["discount"]) // 100
+            price = self.price(product, a["discount"])
             db.execute("INSERT INTO purchases VALUES (?,?,?,?,?)", (operation, uid, product, price, a["discount"]))
             db.execute("UPDATE accounts SET discount=0 WHERE uid=?", (uid,))
             if product == "credits":
