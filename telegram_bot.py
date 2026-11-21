@@ -17,6 +17,7 @@ from telegram.error import BadRequest, Forbidden
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
 from billing import DEFAULT_DB, InputError, Store
+from bot_channels import CHECK, ChannelGate
 from bot_menu import BotMenu, MAIN, SAMPLE_PROMPT
 from bot_media import run_job, speech_text
 from sqs_rpc import MAX_OUTPUT, SqsRpc, correlation
@@ -76,9 +77,10 @@ async def download(context: ContextTypes.DEFAULT_TYPE, file_id: str, destination
 
 
 class VoiceBot:
-    def __init__(self, store, worker, rpc, text_limit, timeout):
+    def __init__(self, store, worker, rpc, text_limit, timeout, admin_ids=()):
         self.store = store
         self.menu = BotMenu(store)
+        self.channels = ChannelGate(store, admin_ids)
         self.worker = worker
         self.rpc = rpc
         self.text_limit = text_limit
@@ -112,6 +114,8 @@ class VoiceBot:
             if cmd == "/start":
                 self.store.mode(uid)
             await self.menu.home(message)
+            if cmd == "/start":
+                await self.channels.allow(message, context.bot, at_start=True)
             return
         screens = {"/speak": "speech", "/subtitles": "subs", "/clone": "clone", "/plans": "plans",
                    "/balance": "account", "/plan": "tariffs", "/voice": "voices", "/buy": "shop", "/promo": "promo"}
@@ -153,11 +157,15 @@ class VoiceBot:
             if account["clone_mode"] and sample is None:
                 if kind != "sample":
                     raise InputError(SAMPLE_PROMPT)
+                if not await self.channels.allow(message, context.bot):
+                    return
                 self.store.mode(uid, clone=True, sample=media.file_id)
                 await self.menu.show(message, "clone", notice="Образец принят.")
                 return
             if kind not in {"text", "video"}:
                 raise InputError(HELP)
+            if not await self.channels.allow(message, context.bot):
+                return
             service = "subtitles" if kind == "video" else ("clone" if sample else "speech")
             job_id = uuid5(NAMESPACE_URL, f"telegram:{context.bot.id}:{uid}:{message.message_id}").hex
             job = self.store.begin(job_id, uid, service, bool(self.rpc), self.timeout)
@@ -297,10 +305,16 @@ def main() -> None:
     timeout = int(os.getenv("RPC_TIMEOUT_SECONDS", "1800"))
     if timeout <= 0:
         raise SystemExit("RPC_TIMEOUT_SECONDS должен быть положительным.")
+    try:
+        admin_ids = {int(item) for item in os.getenv("BOT_ADMIN_IDS", "").split(",") if item.strip()}
+    except ValueError:
+        raise SystemExit("BOT_ADMIN_IDS должен содержать числовые Telegram ID через запятую.") from None
     with ThreadPoolExecutor(max_workers=1, thread_name_prefix="telegram-inference") as worker:
-        bot = VoiceBot(store, worker, rpc, limit, timeout)
+        bot = VoiceBot(store, worker, rpc, limit, timeout, admin_ids)
         app = Application.builder().token(token).post_init(bot.start).post_stop(bot.stop).build()
         private = filters.ChatType.PRIVATE
+        app.add_handler(CommandHandler("channels", bot.channels.admin, filters=private))
+        app.add_handler(CallbackQueryHandler(bot.channels.recheck, pattern=f"^{CHECK}$"))
         app.add_handler(CommandHandler([name for name, _ in COMMANDS], bot.command, filters=private))
         app.add_handler(CallbackQueryHandler(bot.menu.callback, pattern=r"^nav:[0-9a-f]{16}:[a-z_.]+$"))
         app.add_handler(MessageHandler(private & ~filters.COMMAND, bot.receive))

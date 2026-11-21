@@ -2,7 +2,9 @@
 
 import argparse
 import calendar
+import json
 import sqlite3
+import time
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -50,6 +52,10 @@ class Store:
                 CREATE TABLE IF NOT EXISTS purchases (
                     operation TEXT PRIMARY KEY, uid INTEGER, product TEXT, price INTEGER, discount INTEGER
                 );
+                CREATE INDEX IF NOT EXISTS purchases_user ON purchases(uid);
+                CREATE TABLE IF NOT EXISTS channel_rules (
+                    effective_at INTEGER PRIMARY KEY, on_start INTEGER NOT NULL, channels TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS jobs (
                     id TEXT PRIMARY KEY, uid INTEGER, service TEXT, plan TEXT, day TEXT,
                     max_ms INTEGER, voice TEXT, deadline INTEGER, remote INTEGER, state TEXT,
@@ -86,6 +92,41 @@ class Store:
     def profile(self, uid):
         with self.transaction() as db:
             return dict(self.account(db, uid)), self.balance(db, uid)
+
+    def publish_channels(self, effective_at, on_start, channels):
+        with self.transaction() as db:
+            now = int(time.time())
+            if effective_at is not None and effective_at <= now:
+                raise InputError("Для отложенной публикации укажите будущее время.")
+            # Keep the currently effective rule and replace any pending publication.
+            db.execute("""DELETE FROM channel_rules WHERE effective_at > ? OR effective_at <
+                       (SELECT max(effective_at) FROM channel_rules WHERE effective_at <= ?)""", (now, now))
+            db.execute("INSERT OR REPLACE INTO channel_rules VALUES (?,?,?)",
+                       (effective_at if effective_at is not None else now, on_start, json.dumps(channels)))
+
+    def cancel_channel_publication(self):
+        with self.transaction() as db:
+            return db.execute("DELETE FROM channel_rules WHERE effective_at > ?", (int(time.time()),)).rowcount
+
+    def channel_rules(self):
+        with self.transaction() as db:
+            now = int(time.time())
+            rows = db.execute("""SELECT * FROM channel_rules WHERE effective_at >=
+                              coalesce((SELECT max(effective_at) FROM channel_rules WHERE effective_at <= ?), 0)
+                              ORDER BY effective_at""", (now,))
+            return [(r["effective_at"], bool(r["on_start"]), json.loads(r["channels"])) for r in rows]
+
+    def required_channels(self, uid, *, at_start=False):
+        with self.transaction() as db:
+            now = int(time.time())
+            rule = db.execute("""SELECT * FROM channel_rules WHERE effective_at <= ?
+                                 ORDER BY effective_at DESC LIMIT 1""", (now,)).fetchone()
+            if not rule or (at_start and not rule["on_start"]):
+                return []
+            exempt = db.execute("""SELECT EXISTS(SELECT 1 FROM purchases WHERE uid=?) OR
+                                   EXISTS(SELECT 1 FROM accounts WHERE uid=? AND until_ts>?)""",
+                                (uid, uid, now)).fetchone()[0]
+            return [] if exempt else json.loads(rule["channels"])
 
     def dialog(self, uid):
         with self.transaction() as db:
