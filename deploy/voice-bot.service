@@ -1,0 +1,17 @@
+[Unit]
+Description=Telegram voice bot (SQS)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=ubuntu
+WorkingDirectory=/home/ubuntu/voice_generation
+ExecStart=/home/ubuntu/voice_generation/.venv/bin/python telegram_bot.py
+Restart=on-failure
+RestartSec=15
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

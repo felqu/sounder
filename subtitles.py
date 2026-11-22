@@ -5,6 +5,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 from collections import defaultdict
 from dataclasses import dataclass
 from fractions import Fraction
@@ -38,7 +39,10 @@ class SubtitleTiming(BaseModel):
 
 
 COLOR_PATTERN = r"^#[0-9a-fA-F]{6}$"
-DEFAULT_FONT = "/System/Library/Fonts/Supplemental/Arial Bold.ttf"
+DEFAULT_FONT = (
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+    if sys.platform == "linux" else "/System/Library/Fonts/Supplemental/Arial Bold.ttf"
+)
 SRT_TIMING = re.compile(r"(\d{2,}:[0-5][0-9]:[0-5][0-9][,.][0-9]{3})\s+-->\s+"
                         r"(\d{2,}:[0-5][0-9]:[0-5][0-9][,.][0-9]{3})(?:\s+.*)?")
 SRT_TAGS = re.compile(r"</?(?:b|i|u|s|font)(?:\s+[^<>]*)?>", re.IGNORECASE)

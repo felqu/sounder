@@ -1,10 +1,17 @@
 # Локальная озвучка, распознавание речи и субтитры
 
-Утилита для macOS на Apple Silicon. Qwen3-TTS 1.7B CustomVoice поддерживает русский и ещё девять языков и сохраняет моно WAV PCM 16 бит, 24 кГц. VoxCPM2 озвучивает текст на русском и других языках, клонирует голос по образцу и сохраняет моно WAV PCM 16 бит, 48 кГц. Qwen3-ASR 0.6B распознаёт речь в аудио и видеофайлах, в том числе на русском. После загрузки весов модели работают локально через MLX. [Qwen3-TTS](https://huggingface.co/mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit) · [VoxCPM2](https://huggingface.co/mlx-community/VoxCPM2-4bit) · [Qwen3-ASR](https://huggingface.co/mlx-community/Qwen3-ASR-0.6B-8bit)
+Утилита работает на macOS с Apple Silicon и на Linux x86_64 с CPU. Qwen3-TTS 1.7B CustomVoice поддерживает русский и ещё девять языков и сохраняет моно WAV PCM 16 бит, 24 кГц. VoxCPM2 озвучивает текст на русском и других языках, клонирует голос по образцу и сохраняет моно WAV PCM 16 бит, 48 кГц. Qwen3-ASR 0.6B распознаёт речь в аудио и видеофайлах, в том числе на русском. После загрузки весов модели работают локально через MLX. [Qwen3-TTS](https://huggingface.co/mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit) · [VoxCPM2](https://huggingface.co/mlx-community/VoxCPM2-4bit) · [Qwen3-ASR](https://huggingface.co/mlx-community/Qwen3-ASR-0.6B-8bit)
 
 ## Установка
 
-Из каталога проекта, с Python 3.14 и macOS 26 на Apple Silicon:
+На Ubuntu установите системные зависимости:
+
+```sh
+sudo apt-get update
+sudo apt-get install ffmpeg python3-venv libopenblas0-pthread liblapacke libportaudio2 fonts-dejavu-core
+```
+
+На macOS с Apple Silicon установите FFmpeg через `brew install ffmpeg`. На обеих платформах выполните в каталоге проекта с Python 3.14:
 
 ```sh
 python3 -m venv .venv
@@ -14,7 +21,7 @@ python3 -m venv .venv
 .venv/bin/python transcribe.py download
 ```
 
-В `.cache/` веса занимают около 3,1 ГБ для Qwen3-TTS, 2,3 ГБ для VoxCPM2 в 4-битной версии и 1 ГБ для Qwen3-ASR. Для MLX нужен доступ к Metal. Для чтения записей нужен FFmpeg (`brew install ffmpeg`).
+В `.cache/` веса занимают около 3,1 ГБ для Qwen3-TTS, 2,3 ГБ для VoxCPM2 в 4-битной версии и 1 ГБ для Qwen3-ASR. На Linux используется CPU-сборка MLX. Рабочий процесс держит в памяти одну модель и освобождает её перед загрузкой другой. На Mac модели используют Metal.
 
 ## Telegram-бот
 
@@ -24,7 +31,7 @@ python3 -m venv .venv
 cp .env_example .env
 ```
 
-Запустите бота на Mac с доступом к Metal и оставьте процесс работающим. Он получает сообщения через long polling и вызывает модели напрямую.
+Запустите бота на машине с моделями и оставьте процесс работающим. Он получает сообщения через long polling и вызывает модели напрямую.
 
 ```sh
 .venv/bin/python telegram_bot.py
@@ -92,7 +99,7 @@ SQLite-файл по умолчанию расположен в `data/bot.sqlite
 
 ### Один инстанс
 
-`BOT_BACKEND=local` выбран по умолчанию. Бот и модели работают на Mac с Metal и FFmpeg. Запуск — `.venv/bin/python telegram_bot.py`. Запросы к моделям выполняются последовательно, файлы размещаются во временном каталоге на время обработки. Если процесс прервётся во время работы, при следующем запуске бот освободит квоту и попросит прислать материал снова.
+`BOT_BACKEND=local` выбран по умолчанию. Бот и модели работают на одной машине с FFmpeg. Запуск — `.venv/bin/python telegram_bot.py`. Запросы к моделям выполняются последовательно, файлы размещаются во временном каталоге на время обработки. Если процесс прервётся во время работы, при следующем запуске бот освободит квоту и попросит прислать материал снова.
 
 ### Бот на AWS и отдельные воркеры
 
@@ -100,7 +107,7 @@ SQLite-файл по умолчанию расположен в `data/bot.sqlite
 2. Для префикса `voice-rpc/` настройте S3 Lifecycle с истечением через сутки и используйте бакет без версионирования. Бот удаляет файлы после обработки или тайм-аута. Lifecycle очищает остатки после аварий. Если используете версионирование, настройте также удаление предыдущих версий.
 3. На боте и на каждом воркере задайте `AWS_DEFAULT_REGION`, `SQS_REQUEST_URL`, `SQS_REPLY_URL` и `S3_BUCKET`. Используйте стандартные AWS credentials SDK, например IAM-роль на EC2. Держите отдельную очередь ответов для каждого независимого процесса Telegram-бота. Все воркеры одного бота слушают его общую очередь заданий.
 4. На AWS достаточно Python 3.11+ и зависимостей из `requirements-bot.txt`. Задайте `TELEGRAM_BOT_TOKEN`, `BOT_BACKEND=sqs` и путь к SQLite. Запустите один процесс `python telegram_bot.py`.
-5. На каждом воркере установите зависимости из `requirements.txt`, FFmpeg и модели по инструкции выше. Запустите `python sqs_rpc.py` на Mac с Metal. Воркерам нужен исходящий HTTPS к SQS и S3. Токен Telegram и доступ к SQLite им не требуются.
+5. На каждом воркере установите зависимости из `requirements.txt`, FFmpeg и модели по инструкции выше. Запустите `python sqs_rpc.py` на Linux CPU или на Mac с Metal. Воркерам нужен исходящий HTTPS к SQS и S3. Токен Telegram и доступ к SQLite им не требуются.
 
 | Процесс | Права SQS | Права S3 |
 | --- | --- | --- |
