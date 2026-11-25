@@ -5,3 +5,4 @@ outputs/
 .env
 .codex/
 .idea/
+data/

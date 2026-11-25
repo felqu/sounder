@@ -1,0 +1,22 @@
+name: telegram-voice
+services:
+  worker:
+    build:
+      context: ..
+      dockerfile: deploy/worker.Dockerfile
+    platform: linux/amd64
+    restart: unless-stopped
+    environment:
+      AWS_SHARED_CREDENTIALS_FILE: /run/worker-credentials
+      AWS_PROFILE: voice-worker
+      AWS_DEFAULT_REGION: eu-north-1
+      SQS_REQUEST_URL: https://sqs.eu-north-1.amazonaws.com/055896257478/voice-requests
+      SQS_REPLY_URL: https://sqs.eu-north-1.amazonaws.com/055896257478/voice-replies
+      S3_BUCKET: voice-rpc-055896257478-eu-north-1
+    volumes:
+      - type: bind
+        source: ${USERPROFILE:?Windows user profile required}/.aws/voice-worker-credentials
+        target: /run/worker-credentials
+        read_only: true
+        bind:
+          create_host_path: false

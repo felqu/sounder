@@ -1,0 +1,95 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Telegram voice bot SQS transport and S3 storage
+Resources:
+  Requests:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: voice-requests
+      VisibilityTimeout: 120
+      ReceiveMessageWaitTimeSeconds: 20
+      SqsManagedSseEnabled: true
+  Replies:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: voice-replies
+      VisibilityTimeout: 120
+      ReceiveMessageWaitTimeSeconds: 20
+      SqsManagedSseEnabled: true
+  Media:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub 'voice-rpc-${AWS::AccountId}-${AWS::Region}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-temporary-audio
+            Status: Enabled
+            Prefix: voice-rpc/
+            ExpirationInDays: 1
+  BotRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ec2.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: VoiceBotTransport
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: sqs:SendMessage
+                Resource: !GetAtt Requests.Arn
+              - Effect: Allow
+                Action: [sqs:ReceiveMessage, sqs:DeleteMessage]
+                Resource: !GetAtt Replies.Arn
+              - Effect: Allow
+                Action: s3:PutObject
+                Resource: [!Sub '${Media.Arn}/voice-rpc/*/source', !Sub '${Media.Arn}/voice-rpc/*/sample']
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub '${Media.Arn}/voice-rpc/*/result'
+              - Effect: Allow
+                Action: s3:DeleteObject
+                Resource: !Sub '${Media.Arn}/voice-rpc/*'
+  BotProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref BotRole]
+  WorkerPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: VoiceQueueWorker
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: [sqs:ReceiveMessage, sqs:ChangeMessageVisibility, sqs:DeleteMessage]
+            Resource: !GetAtt Requests.Arn
+          - Effect: Allow
+            Action: sqs:SendMessage
+            Resource: !GetAtt Replies.Arn
+          - Effect: Allow
+            Action: s3:ListBucket
+            Resource: !GetAtt Media.Arn
+          - Effect: Allow
+            Action: s3:GetObject
+            Resource: !Sub '${Media.Arn}/voice-rpc/*'
+          - Effect: Allow
+            Action: s3:PutObject
+            Resource: !Sub '${Media.Arn}/voice-rpc/*/result'
+Outputs:
+  RequestURL: {Value: !Ref Requests}
+  ReplyURL: {Value: !Ref Replies}
+  Bucket: {Value: !Ref Media}
+  InstanceProfile: {Value: !Ref BotProfile}
+  WorkerPolicyArn: {Value: !Ref WorkerPolicy}

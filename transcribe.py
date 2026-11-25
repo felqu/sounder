@@ -7,12 +7,12 @@ import subprocess
 import sys
 from contextlib import redirect_stdout
 from datetime import timedelta
-from functools import cache
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import TypedDict
 from uuid import uuid4
 
+from model_runtime import cache_model
 from voice import CACHE_DIR, OUTPUT_DIR, PROJECT
 
 
@@ -41,7 +41,7 @@ def download_model() -> Path:
     return MODEL_DIR
 
 
-@cache
+@cache_model
 def load_model():
     required_files = (
         "config.json", "merges.txt", "vocab.json", "tokenizer_config.json",
@@ -61,7 +61,7 @@ def ffmpeg_binary(name: str = "ffmpeg") -> str:
     homebrew = Path("/opt/homebrew/bin") / name
     if homebrew.is_file():
         return str(homebrew)
-    raise RuntimeError("Установите FFmpeg командой brew install ffmpeg.")
+    raise RuntimeError("Установите FFmpeg и добавьте ffmpeg и ffprobe в PATH.")
 
 
 def decode_audio(source: Path, *, sync_timestamps: bool = False):

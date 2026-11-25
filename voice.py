@@ -7,12 +7,15 @@ import sys
 import wave
 from collections.abc import Callable, Iterable
 from contextlib import redirect_stdout
-from functools import cache, partial
+from functools import partial
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from textwrap import wrap
 from typing import TYPE_CHECKING, TypedDict
 from uuid import uuid4
+
+from model_runtime import cache_model
+import linux_tts
 
 if TYPE_CHECKING:
     from mlx_audio.tts.models.base import GenerationResult
@@ -24,6 +27,10 @@ OUTPUT_DIR = PROJECT / "outputs"
 MODEL_ID = "mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit"
 MODEL_REVISION = "41d3337e8b7f2843a75841595fc14e4b9a7a4b96"
 MODEL_DIR = CACHE_DIR / "qwen3-tts" / MODEL_REVISION[:7]
+if sys.platform == "linux":
+    MODEL_ID = linux_tts.REPOSITORY
+    MODEL_REVISION = linux_tts.REVISION
+    MODEL_DIR = CACHE_DIR / "qwen3-tts-gguf" / MODEL_REVISION[:7]
 VOXCPM2_MODEL_ID = "mlx-community/VoxCPM2-4bit"
 VOXCPM2_REVISION = "dc9e5c187858da5f4a13dc4c247e297339216381"
 VOXCPM2_DIR = CACHE_DIR / "voxcpm2" / VOXCPM2_REVISION[:7]
@@ -68,12 +75,15 @@ def download_model(model: str = "qwen3-tts") -> Path:
             token=False, ignore_patterns=["test_*.wav"],
         )
         return VOXCPM2_DIR
-    snapshot_download(MODEL_ID, revision=MODEL_REVISION, local_dir=MODEL_DIR, token=False)
+    files = [linux_tts.TALKER, linux_tts.CODEC] if sys.platform == "linux" else None
+    snapshot_download(MODEL_ID, revision=MODEL_REVISION, local_dir=MODEL_DIR, token=False, allow_patterns=files)
     return MODEL_DIR
 
 
-@cache
+@cache_model
 def load_model():
+    if sys.platform == "linux":
+        return linux_tts.CustomVoice(CACHE_DIR, MODEL_DIR)
     required_files = (
         "config.json", "merges.txt", "vocab.json", "tokenizer_config.json",
         "model.safetensors", "speech_tokenizer/config.json", "speech_tokenizer/model.safetensors",
@@ -86,7 +96,7 @@ def load_model():
     return load_mlx_model(MODEL_DIR)
 
 
-@cache
+@cache_model
 def load_voxcpm2():
     if not all((VOXCPM2_DIR / name).is_file() for name in VOXCPM2_FILES):
         raise RuntimeError("Модель не загружена. Выполните .venv/bin/python voice.py download --model voxcpm2.")
@@ -123,11 +133,16 @@ def wav_destination(output: Path | None = None) -> Path:
     return destination
 
 
+class DurationExceeded(ValueError):
+    """Generated audio exceeded the caller's duration budget."""
+
+
 def write_wav(
     destination: Path,
     sample_rate: int,
     chunks: list[str],
     generate: Callable[[str], Iterable["GenerationResult"]],
+    max_ms: int | None = None,
 ) -> AudioFile:
     import numpy as np
 
@@ -145,6 +160,8 @@ def write_wav(
                     if not np.isfinite(samples).all():
                         raise RuntimeError("Модель вернула некорректные аудиоданные.")
                     pcm = np.rint(np.clip(samples, -1.0, 1.0) * 32767).astype("<i2")
+                    if max_ms is not None and (wav.getnframes() + len(pcm)) * 1000 > max_ms * sample_rate:
+                        raise DurationExceeded
                     wav.writeframesraw(pcm.tobytes())
                 if wav.getnframes() == before:
                     raise RuntimeError("Модель не сгенерировала аудио для фрагмента текста.")
@@ -165,6 +182,8 @@ def synthesize(
     voice: str = DEFAULT_VOICE,
     language: str = DEFAULT_LANGUAGE,
     output: Path | None = None,
+    *,
+    max_ms: int | None = None,
 ) -> AudioResult:
     chunks = split_text(text)
     if not chunks:
@@ -178,7 +197,7 @@ def synthesize(
     destination = wav_destination(output)
     model = load_model()
     generate = partial(model.generate_custom_voice, speaker=voice, language=language)
-    return {**write_wav(destination, model.sample_rate, chunks, generate), "voice": voice, "language": language}
+    return {**write_wav(destination, model.sample_rate, chunks, generate, max_ms), "voice": voice, "language": language}
 
 
 def synthesize_voxcpm2(
@@ -188,6 +207,7 @@ def synthesize_voxcpm2(
     instruct: str | None = None,
     *,
     output: Path | None = None,
+    max_ms: int | None = None,
 ) -> VoxCPM2Result:
     chunks = split_text(text)
     if not chunks:
@@ -224,7 +244,7 @@ def synthesize_voxcpm2(
                 reference_audio = result.audio[:model.sample_rate * 8]
             yield result
 
-    return {**write_wav(destination, model.sample_rate, chunks, generate), "model": VOXCPM2_MODEL_ID}
+    return {**write_wav(destination, model.sample_rate, chunks, generate, max_ms), "model": VOXCPM2_MODEL_ID}
 
 
 def main() -> None:

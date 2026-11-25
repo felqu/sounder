@@ -1,0 +1,11 @@
+**
+!requirements.txt
+!requirements-bot.txt
+!voice.py
+!linux_tts.py
+!model_runtime.py
+!transcribe.py
+!subtitles.py
+!billing.py
+!bot_media.py
+!sqs_rpc.py
