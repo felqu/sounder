@@ -1,4 +1,4 @@
-"""Qwen3-TTS CustomVoice inference using the CPU-native GGML executable."""
+"""Qwen3-TTS CustomVoice inference using the Linux GGML executable."""
 
 import os
 import subprocess
@@ -6,6 +6,8 @@ import wave
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+
+from model_runtime import cuda_requested
 
 
 REPOSITORY = "Serveurperso/Qwen3-TTS-GGUF"
@@ -30,8 +32,11 @@ class CustomVoice:
 
         with TemporaryDirectory(prefix="qwen-tts-") as folder:
             wav_path = Path(folder) / "speech.wav"
+            device_args = []
+            if "VOICE_DEVICE" in os.environ:
+                device_args = ["--device", "CUDA0" if cuda_requested() else "CPU"]
             subprocess.run(
-                [self.binary, "--model", self.model_dir / TALKER, "--codec", self.model_dir / CODEC,
+                [self.binary, *device_args, "--model", self.model_dir / TALKER, "--codec", self.model_dir / CODEC,
                  "--speaker", speaker, "--lang", language, "-o", wav_path],
                 input=text.encode("utf-8"), capture_output=True, check=True,
             )

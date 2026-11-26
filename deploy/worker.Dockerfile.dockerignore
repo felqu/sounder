@@ -1,5 +1,5 @@
 **
-!requirements.txt
+!requirements-common.txt
 !requirements-bot.txt
 !voice.py
 !linux_tts.py

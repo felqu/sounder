@@ -1,6 +1,6 @@
 # Локальная озвучка, распознавание речи и субтитры
 
-Утилита работает на macOS с Apple Silicon и на Linux x86_64 с CPU. Qwen3-TTS 1.7B CustomVoice поддерживает русский и ещё девять языков и сохраняет моно WAV PCM 16 бит, 24 кГц. VoxCPM2 озвучивает текст на русском и других языках, клонирует голос по образцу и сохраняет моно WAV PCM 16 бит, 48 кГц. Qwen3-ASR 0.6B распознаёт речь в аудио и видеофайлах, в том числе на русском. После загрузки весов модели работают локально через MLX. [Qwen3-TTS](https://huggingface.co/mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit) · [VoxCPM2](https://huggingface.co/mlx-community/VoxCPM2-4bit) · [Qwen3-ASR](https://huggingface.co/mlx-community/Qwen3-ASR-0.6B-8bit)
+Утилита работает на macOS с Apple Silicon, на Linux x86_64 с CPU и в Docker на Windows с NVIDIA GPU. Qwen3-TTS 1.7B CustomVoice поддерживает русский и ещё девять языков и сохраняет моно WAV PCM 16 бит, 24 кГц. VoxCPM2 озвучивает текст на русском и других языках, клонирует голос по образцу и сохраняет моно WAV PCM 16 бит, 48 кГц. Qwen3-ASR 0.6B распознаёт речь в аудио и видеофайлах, в том числе на русском. После загрузки весов модели работают локально. [Qwen3-TTS](https://huggingface.co/mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit) · [VoxCPM2](https://huggingface.co/mlx-community/VoxCPM2-4bit) · [Qwen3-ASR](https://huggingface.co/mlx-community/Qwen3-ASR-0.6B-8bit)
 
 ## Установка
 
@@ -21,7 +21,21 @@ python3 -m venv .venv
 .venv/bin/python transcribe.py download
 ```
 
-В `.cache/` веса занимают около 3,1 ГБ для Qwen3-TTS, 2,3 ГБ для VoxCPM2 в 4-битной версии и 1 ГБ для Qwen3-ASR. На Linux используется CPU-сборка MLX. Рабочий процесс держит в памяти одну модель и освобождает её перед загрузкой другой. На Mac модели используют Metal.
+В `.cache/` веса занимают около 3,1 ГБ для Qwen3-TTS, 2,3 ГБ для VoxCPM2 в 4-битной версии и 1 ГБ для Qwen3-ASR. При установке из `requirements.txt` на Linux используется CPU-сборка MLX. Воркер Linux освобождает предыдущую модель перед загрузкой следующей. На Mac модели используют Metal.
+
+## GPU-воркер на Windows
+
+Для контейнера нужен Docker Desktop с включённым **Use the WSL 2 based engine**, режим Linux containers и драйвер NVIDIA для Windows с поддержкой CUDA 12.9. MLX требует видеокарту с compute capability 7.5 или выше. [Поддержка GPU в Docker Desktop](https://docs.docker.com/desktop/features/gpu/) · [Требования MLX 0.32.4](https://github.com/ml-explore/mlx/blob/v0.32.4/docs/src/install.rst#cuda)
+
+Из корня обновлённого проекта в PowerShell проверьте доступ Docker к видеокарте, затем пересоберите и запустите воркер. Для Compose нужен настроенный файл `%USERPROFILE%\.aws\voice-worker-credentials` с профилем `voice-worker`.
+
+```powershell
+docker run --rm --gpus all nvidia/cuda:12.9.1-base-ubuntu24.04 nvidia-smi
+docker compose -f deploy/worker.compose.yaml up -d --build worker
+docker compose -f deploy/worker.compose.yaml logs --tail 30 worker
+```
+
+В строке `MLX CUDA` воркер выводит имя видеокарты после пробного вычисления и до первого запроса к SQS. Qwen3-TTS использует устройство `CUDA0` в GGML, VoxCPM2 и Qwen3-ASR используют GPU в MLX. Во время обработки задания команда `nvidia-smi -l 1` в отдельном окне PowerShell показывает загрузку GPU и расход видеопамяти.
 
 ## Telegram-бот
 
@@ -107,7 +121,7 @@ SQLite-файл по умолчанию расположен в `data/bot.sqlite
 2. Для префикса `voice-rpc/` настройте S3 Lifecycle с истечением через сутки и используйте бакет без версионирования. Бот удаляет файлы после обработки или тайм-аута. Lifecycle очищает остатки после аварий. Если используете версионирование, настройте также удаление предыдущих версий.
 3. На боте и на каждом воркере задайте `AWS_DEFAULT_REGION`, `SQS_REQUEST_URL`, `SQS_REPLY_URL` и `S3_BUCKET`. Используйте стандартные AWS credentials SDK, например IAM-роль на EC2. Держите отдельную очередь ответов для каждого независимого процесса Telegram-бота. Все воркеры одного бота слушают его общую очередь заданий.
 4. На AWS достаточно Python 3.11+ и зависимостей из `requirements-bot.txt`. Задайте `TELEGRAM_BOT_TOKEN`, `BOT_BACKEND=sqs` и путь к SQLite. Запустите один процесс `python telegram_bot.py`.
-5. На каждом воркере установите зависимости из `requirements.txt`, FFmpeg и модели по инструкции выше. Запустите `python sqs_rpc.py` на Linux CPU или на Mac с Metal. Воркерам нужен исходящий HTTPS к SQS и S3. Токен Telegram и доступ к SQLite им не требуются.
+5. Для Windows с NVIDIA запустите GPU-воркер через Compose по инструкции выше. Для Linux CPU и Mac с Metal установите зависимости из `requirements.txt`, FFmpeg и модели, затем запустите `python sqs_rpc.py`. Воркерам нужен исходящий HTTPS к SQS и S3. Токен Telegram и доступ к SQLite им не требуются.
 
 | Процесс | Права SQS | Права S3 |
 | --- | --- | --- |
