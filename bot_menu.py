@@ -1,38 +1,23 @@
 """Telegram reply keyboard and inline navigation for private chats."""
 
-import time
-from datetime import UTC, datetime
 from uuid import uuid4
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup
 
-from billing import FREE_VOICES, InputError
-from voice import VOICES
+from billing import InputError
 
 SAMPLE_PROMPT = (
     "Запишите 5–15 секунд своим голосом или пришлите аудиофайл с чистой речью. "
     "Затем я попрошу текст для озвучки."
 )
 
-PLANS = (
-    "Бесплатно — ежедневно 2 обычные озвучки и 2 расшифровки, до 30 с каждая. "
-    "Три голоса, стандартная скорость.\n"
-    "Кредиты — 10 за каждые начатые 90 с озвучки или субтитров, либо 60 с клонирования.\n"
-    "Подписка на месяц — ежедневно по 10 мин обычной озвучки и субтитров, 5 мин клонирования.\n"
-    "Платные тарифы открывают все стандартные голоса. Сутки считаются по UTC.\n"
-    "Выбор тарифа: /plan free, /plan credits, /plan subscription. Тестовая покупка — /buy."
-)
-
-
 ROOT = (
     (("Озвучить", "speech"), ("Субтитры", "subs"), ("Создать клон голоса", "clone")),
-    (("Ваш аккаунт", "account"), ("Купить кредиты/подписку", "shop"), ("О сервисе", "about")),
+    (("Ваш аккаунт", "account"), ("О сервисе", "about")),
 )
 SECTIONS = dict(item for row in ROOT for item in row)
-MAIN = ReplyKeyboardMarkup([[label for label, _ in row] for row in ROOT],
-                           resize_keyboard=True, is_persistent=True)
-PLAN_NAMES = {"free": "Бесплатный", "credits": "За кредиты", "subscription": "По подписке"}
-PRODUCTS = {"credits": "100 кредитов", "month": "Подписка на месяц"}
+SERVICES = {"speech": "Озвучка", "subtitles": "Субтитры", "clone": "Клонирование"}
+SCREEN_SERVICES = {"speech": "speech", "subs": "subtitles", "clone": "clone"}
 HOME = ("Главное меню", "home")
 BACK = "Назад"
 
@@ -40,32 +25,40 @@ BACK = "Назад"
 class BotMenu:
     def __init__(self, store):
         self.store = store
+        rows = [[label for label, screen in row if self.available(screen)] for row in ROOT]
+        self.keyboard = ReplyKeyboardMarkup([row for row in rows if row], resize_keyboard=True, is_persistent=True)
+
+    def available(self, screen):
+        service = SCREEN_SERVICES.get(screen)
+        return service is None or self.store.limits[service].per_day > 0
+
+    def limits_text(self, uid):
+        remaining = self.store.remaining_today(uid)
+        lines = ["Бесплатные лимиты до 00:00 UTC"]
+        for service, label in SERVICES.items():
+            limit = self.store.limits[service]
+            if limit.per_day:
+                lines.append(f"{label} — осталось {remaining[service]} из {limit.per_day}, до {limit.seconds} с за запрос.")
+            else:
+                lines.append(f"{label} — временно недоступно.")
+        return "\n".join(lines)
 
     async def home(self, message, text="Выберите раздел."):
         self.store.use_standard_voice(message.chat_id)
         self.store.set_dialog(message.chat_id, "home", "")
-        await message.reply_text(text, reply_markup=MAIN)
+        await message.reply_text(text, reply_markup=self.keyboard)
 
     async def input(self, message, screen):
         """Handle keyboard taps before treating any user text as an inference request."""
         if section := SECTIONS.get(message.text):
             await self.show(message, section)
             return True
-        if screen == "clone_locked" or screen.startswith("offer."):
-            await message.reply_text("Выберите действие кнопкой под сообщением или откройте главное меню.", reply_markup=MAIN)
+        # Old reply keyboards and saved purchase/promo screens can outlive a deployment.
+        active = {"home", "speech", "subs", "clone", "voices", "limits", "account", "about"}
+        if message.text == "Купить кредиты/подписку" or screen not in active or not self.available(screen):
+            await self.home(message, "Выберите услугу в обновлённом меню. Бесплатные лимиты — /limits.")
             return True
-        if screen != "promo":
-            return False
-        if not message.text:
-            await message.reply_text("Пришлите промокод текстом или выберите другой раздел.")
-            return True
-        try:
-            notice = self.store.redeem(message.chat_id, message.text)
-        except InputError as error:
-            await message.reply_text(str(error))
-        else:
-            await self.show(message, "account", notice=notice)
-        return True
+        return False
 
     async def callback(self, update, context):
         query = update.callback_query
@@ -85,17 +78,8 @@ class BotMenu:
         try:
             if action.startswith("voice."):
                 value = action.removeprefix("voice.")
-                self.store.select(uid, "voice", value)
+                self.store.select_voice(uid, value)
                 target = "speech"
-            elif action.startswith("plan."):
-                value = action.removeprefix("plan.")
-                self.store.select(uid, "plan", value)
-                target = "account"
-            elif action == "confirm" and screen.startswith("offer."):
-                product = screen.removeprefix("offer.")
-                price = self.store.purchase(uid, f"menu:{uid}:{revision}", product)
-                notice = f"Тестовая покупка выполнена. {PRODUCTS[product]} за {price} тестовых единиц."
-                target = "account"
             elif action == "home":
                 await self.home(message)
                 await query.edit_message_reply_markup(reply_markup=None)
@@ -108,16 +92,20 @@ class BotMenu:
 
     async def show(self, message, screen, *, edit=None, notice="", replace_sample=False, parent=None):
         uid = message.chat_id
-        account, balance = self.store.profile(uid)
+        account = self.store.profile(uid)
         rows = []
         back = None
-        if screen == "speech":
+        if not self.available(screen):
+            self.store.use_standard_voice(uid)
+            text = "Услуга сейчас недоступна. Выберите другой раздел."
+            screen = "unavailable"
+            rows = [[("Бесплатные лимиты", "limits")]]
+        elif screen == "speech":
             self.store.use_standard_voice(uid)
             text = f"Голос — {account['voice']}. Пришлите текст или файл .txt в UTF-8. В ответ придёт MP3."
             rows = [[("Выбрать голос", "voices")]]
         elif screen == "voices":
-            voices = FREE_VOICES if account["plan"] == "free" else VOICES
-            choices = [(voice, f"voice.{voice}") for voice in voices]
+            choices = [(voice, f"voice.{voice}") for voice in self.store.voices]
             rows = [choices[i:i + 3] for i in range(0, len(choices), 3)]
             text = f"Сейчас выбран {account['voice']}. Каким голосом озвучить текст?"
             back = "speech"
@@ -125,50 +113,21 @@ class BotMenu:
             self.store.use_standard_voice(uid)
             text = "Пришлите видео MP4 или MOV до 20 МБ. В ответ придёт файл SRT с таймкодами."
         elif screen == "clone":
-            eligible = ((account["plan"] == "credits" and balance >= 10) or
-                        (account["plan"] == "subscription" and account["until_ts"] > time.time()))
-            if eligible:
-                sample = None if replace_sample else account["sample"]
-                self.store.mode(uid, clone=True, sample=sample)
-                text = SAMPLE_PROMPT
-                if sample:
-                    text = "Пришлите текст или .txt для озвучки голосом из вашего образца."
-                    rows = [[("Заменить образец", "replace")]]
-            else:
-                text = "Для озвучки своим голосом нужен кредитный тариф с балансом от 10 кредитов или активная подписка."
-                rows = [[("Выбрать тариф", "tariffs"), ("Купить", "shop")]]
-                screen = "clone_locked"
-        elif screen == "account":
-            text = (f"Ваш аккаунт\nТариф — {PLAN_NAMES[account['plan']]}\nКредиты — {balance}\n"
-                    f"Голос — {account['voice']}\nСкидка на покупку — {account['discount']}%")
-            if account["until_ts"]:
-                until = datetime.fromtimestamp(account["until_ts"], UTC).strftime("%d.%m.%Y %H:%M UTC")
-                text += f"\nПодписка до {until}"
-            rows = [[("Выбрать тариф", "tariffs"), ("Ввести промокод", "promo")], [("Купить", "shop")]]
-        elif screen == "tariffs":
-            text = f"Текущий тариф — {PLAN_NAMES[account['plan']]}. Выберите тариф для следующих запросов."
-            rows = [[(label, f"plan.{key}")] for key, label in PLAN_NAMES.items()]
-            back = {"plans": "plans", "clone_locked": "clone"}.get(parent, "account")
-        elif screen == "promo":
-            text = "Пришлите промокод следующим сообщением."
-            back = "shop" if parent == "shop" else "account"
-        elif screen == "shop":
-            text = "Выберите тестовую покупку. Оплата имитируется."
-            rows = [[(label, f"offer.{key}")] for key, label in PRODUCTS.items()]
-            rows.append([("Условия тарифов", "plans"), ("Ввести промокод", "promo")])
-        elif screen.startswith("offer.") and screen.removeprefix("offer.") in PRODUCTS:
-            product = screen.removeprefix("offer.")
-            price = self.store.price(product, account["discount"])
-            text = f"{PRODUCTS[product]} — {price} тестовых единиц. Подтвердить тестовую покупку?"
-            rows = [[("Подтвердить покупку", "confirm")]]
-            back = "shop"
-        elif screen == "plans":
-            text = PLANS
-            rows = [[("Выбрать тариф", "tariffs"), ("Купить", "shop")]]
-            back = parent if parent in {"shop", "about"} else None
+            sample = None if replace_sample else account["sample"]
+            self.store.mode(uid, clone=True, sample=sample)
+            text = SAMPLE_PROMPT
+            if sample:
+                text = "Пришлите текст или .txt для озвучки голосом из вашего образца."
+                rows = [[("Заменить образец", "replace")]]
+        elif screen in {"account", "limits"}:
+            text = self.limits_text(uid)
+            if screen == "account":
+                text = f"Ваш аккаунт\nГолос — {account['voice']}\n\n{text}"
+            elif parent == "about":
+                back = "about"
         elif screen == "about":
-            text = "Бот озвучивает тексты стандартным голосом или по вашему образцу и создаёт субтитры для видео."
-            rows = [[("Условия тарифов", "plans")]]
+            text = "Бот озвучивает тексты и создаёт субтитры для видео."
+            rows = [[("Бесплатные лимиты", "limits")]]
         else:
             await self.home(message)
             return

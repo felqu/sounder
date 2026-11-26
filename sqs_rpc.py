@@ -150,10 +150,13 @@ class SqsRpc:
 
 def main():
     from dotenv import load_dotenv
+    from model_runtime import check_cuda, cuda_requested
     from voice import PROJECT
 
     load_dotenv(PROJECT / ".env")
     logging.basicConfig(level=logging.INFO)
+    if cuda_requested():
+        check_cuda()
     rpc = SqsRpc()
     while True:
         try:

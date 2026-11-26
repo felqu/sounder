@@ -16,9 +16,9 @@ from telegram.constants import FileSizeLimit
 from telegram.error import BadRequest, Forbidden
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
-from billing import DEFAULT_DB, InputError, Store
+from billing import DEFAULT_DB, InputError, Store, integer_setting
 from bot_channels import CHECK, ChannelGate
-from bot_menu import BotMenu, MAIN, SAMPLE_PROMPT
+from bot_menu import BotMenu, SAMPLE_PROMPT
 from bot_media import run_job, speech_text
 from sqs_rpc import MAX_OUTPUT, SqsRpc, correlation
 from voice import PROJECT
@@ -27,22 +27,19 @@ from voice import PROJECT
 HELP = (
     "Пришлите текст или файл .txt в UTF-8 — я верну озвучку в MP3.\n\n"
     "Для субтитров пришлите видео MP4 или MOV — вы получите файл SRT.\n\n"
-    "Чтобы озвучить текст своим голосом, нажмите /clone. "
-    "Вернуться к обычному голосу можно командой /speak.\n\nТарифы — /plans, баланс — /balance, выбор голоса — /voice."
+    "Бесплатные лимиты — /limits, выбор голоса — /voice."
 )
 COMMANDS = [
     ("menu", "Открыть главное меню"),
-    ("plans", "Условия тарифов"),
-    ("plan", "Выбрать free, credits или subscription"),
-    ("balance", "Баланс, тариф и срок подписки"),
+    ("limits", "Бесплатные лимиты и остаток на сегодня"),
     ("voice", "Выбрать голос"),
-    ("buy", "Тестовая покупка кредитов или подписки"),
-    ("promo", "Активировать промокод"),
     ("start", "Как пользоваться ботом"),
     ("speak", "Озвучить текст обычным голосом"),
     ("subtitles", "Получить SRT из MP4 или MOV"),
     ("clone", "Озвучить текст своим голосом"),
 ]
+COMMAND_SCREENS = {"speak": "speech", "subtitles": "subs", "clone": "clone", "limits": "limits",
+                   "voice": "voices", "plans": "limits", "balance": "account"}
 
 
 def content_kind(message: Message) -> str | None:
@@ -90,7 +87,8 @@ class VoiceBot:
         self.delivering = set()
 
     async def start(self, app):
-        await app.bot.set_my_commands(COMMANDS)
+        commands = [(name, label) for name, label in COMMANDS if self.menu.available(COMMAND_SCREENS.get(name))]
+        await app.bot.set_my_commands(commands)
         for job in self.store.pending():
             if job["state"] == "staging" or not (job["remote"] and self.rpc):
                 self.store.transition(job["id"], job["state"], "failed")
@@ -108,34 +106,26 @@ class VoiceBot:
     async def command(self, update, context):
         message = update.message
         uid = message.chat_id
-        cmd = message.text.split()[0].split("@")[0].lower()
+        cmd = message.text.split()[0].split("@")[0][1:].lower()
         arg = " ".join(context.args)
-        if cmd in {"/start", "/menu"}:
-            if cmd == "/start":
+        if cmd in {"start", "menu"}:
+            if cmd == "start":
                 self.store.mode(uid)
             await self.menu.home(message)
-            if cmd == "/start":
+            if cmd == "start":
                 await self.channels.allow(message, context.bot, at_start=True)
             return
-        screens = {"/speak": "speech", "/subtitles": "subs", "/clone": "clone", "/plans": "plans",
-                   "/balance": "account", "/plan": "tariffs", "/voice": "voices", "/buy": "shop", "/promo": "promo"}
-        if not arg or cmd in {"/speak", "/subtitles", "/clone", "/plans", "/balance"}:
-            if cmd in {"/speak", "/subtitles"}:
-                self.store.mode(uid)
-            await self.menu.show(message, screens[cmd], replace_sample=cmd == "/clone")
-            return
-        try:
-            if cmd in {"/plan", "/voice"}:
-                self.store.select(uid, cmd[1:], arg.lower())
-                reply = f"Выбран тариф {arg}." if cmd == "/plan" else f"Выбран голос {arg}."
-            elif cmd == "/promo":
-                reply = self.store.redeem(uid, arg)
+        if cmd == "voice" and arg:
+            try:
+                self.store.select_voice(uid, arg.lower())
+            except InputError as error:
+                await self.menu.show(message, "voices", notice=str(error))
             else:
-                price = self.store.purchase(uid, f"buy:{uid}:{message.message_id}", arg.lower())
-                reply = f"Тестовая покупка выполнена за {price} тестовых единиц."
-            await self.menu.home(message, reply)
-        except InputError as error:
-            await self.menu.show(message, screens[cmd], notice=str(error))
+                await self.menu.home(message, f"Выбран голос {arg.lower()}.")
+            return
+        if cmd in {"speak", "subtitles"}:
+            self.store.mode(uid)
+        await self.menu.show(message, COMMAND_SCREENS[cmd], replace_sample=cmd == "clone")
 
     async def receive(self, update, context):
         message = update.message
@@ -148,7 +138,7 @@ class VoiceBot:
         try:
             if media:
                 check_size(media.file_size)
-            account, _ = self.store.profile(uid)
+            account = self.store.profile(uid)
             if screen == "subs" and kind != "video":
                 raise InputError("Пришлите видео MP4 или MOV. Для озвучки выберите «Озвучить».")
             if screen in {"speech", "clone"} and kind == "video":
@@ -177,7 +167,7 @@ class VoiceBot:
     async def process(self, job, message, context, media, sample):
         try:
             status = "Готовлю субтитры…" if job["service"] == "subtitles" else "Готовлю озвучку…"
-            await message.reply_text(status, reply_markup=MAIN)
+            await message.reply_text(status, reply_markup=self.menu.keyboard)
             async with self.slot:
                 with TemporaryDirectory(prefix="telegram-voice-") as tmp:
                     folder = Path(tmp)
@@ -244,7 +234,7 @@ class VoiceBot:
                 if not self.store.transition(job["id"], job["state"], "failed"):
                     continue
                 await self.cleanup(job["id"])
-                await self.notify(app, job, "Истекло время ожидания. Запрос не оплачен. Попробуйте ещё раз.")
+                await self.notify(app, job, "Истекло время ожидания. Попробуйте ещё раз.")
             elif job["state"] == "queued":
                 try:
                     await asyncio.to_thread(self.rpc.submit, job)
@@ -289,11 +279,10 @@ def main() -> None:
     if not token:
         raise SystemExit("Укажите TELEGRAM_BOT_TOKEN в .env или в окружении процесса.")
     try:
-        limit = int(os.getenv("BOT_MAX_TEXT_CHARS", "12000"))
-        if limit < 1:
-            raise ValueError
-    except ValueError:
-        raise SystemExit("BOT_MAX_TEXT_CHARS должен быть целым положительным числом.") from None
+        limit = integer_setting("BOT_MAX_TEXT_CHARS", 12000, 1)
+        store = Store(os.getenv("BOT_DB_PATH", DEFAULT_DB))
+    except ValueError as error:
+        raise SystemExit(str(error)) from None
 
     logging.basicConfig(level=logging.INFO)
     logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -301,7 +290,6 @@ def main() -> None:
     if mode not in {"local", "sqs"}:
         raise SystemExit("BOT_BACKEND должен быть local или sqs.")
     rpc = SqsRpc() if mode == "sqs" else None
-    store = Store(os.getenv("BOT_DB_PATH", DEFAULT_DB))
     timeout = int(os.getenv("RPC_TIMEOUT_SECONDS", "1800"))
     if timeout <= 0:
         raise SystemExit("RPC_TIMEOUT_SECONDS должен быть положительным.")
@@ -315,7 +303,7 @@ def main() -> None:
         private = filters.ChatType.PRIVATE
         app.add_handler(CommandHandler("channels", bot.channels.admin, filters=private))
         app.add_handler(CallbackQueryHandler(bot.channels.recheck, pattern=f"^{CHECK}$"))
-        app.add_handler(CommandHandler([name for name, _ in COMMANDS], bot.command, filters=private))
+        app.add_handler(CommandHandler([name for name, _ in COMMANDS] + ["plans", "balance"], bot.command, filters=private))
         app.add_handler(CallbackQueryHandler(bot.menu.callback, pattern=r"^nav:[0-9a-f]{16}:[a-z_.]+$"))
         app.add_handler(MessageHandler(private & ~filters.COMMAND, bot.receive))
         app.run_polling(allowed_updates=["message", "callback_query"])

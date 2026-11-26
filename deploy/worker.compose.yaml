@@ -5,6 +5,13 @@ services:
       context: ..
       dockerfile: deploy/worker.Dockerfile
     platform: linux/amd64
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
     restart: unless-stopped
     environment:
       AWS_SHARED_CREDENTIALS_FILE: /run/worker-credentials

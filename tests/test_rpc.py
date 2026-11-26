@@ -39,7 +39,6 @@ class RequestReply(unittest.IsolatedAsyncioTestCase):
         self.client = VoiceBot(self.store, None, self.rpc, 12000, 60)
 
     async def stage(self):
-        self.store.purchase(123, "buy", "credits")
         message = SimpleNamespace(chat_id=123, message_id=5, text="Привет", reply_text=AsyncMock(),
                                   voice=None, audio=None, video=None, document=None)
 
@@ -64,7 +63,7 @@ class RequestReply(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((folder / "source").read_text(), "Привет")
             path = folder / "speech.mp3"
             path.write_bytes(b"audio")
-            return path, 90001
+            return path, 29001
 
         with patch("sqs_rpc.run_job", side_effect=infer) as inference:
             for _ in range(2):
@@ -74,7 +73,7 @@ class RequestReply(unittest.IsolatedAsyncioTestCase):
             reply = self.rpc.receive(self.rpc.replies, 0)[0]
             self.assertEqual(json.loads(reply["Body"]), {"id": job["id"]})
             await self.client.handle_reply(self.app, reply)
-        self.assertEqual(self.store.profile(123)[1], 80)
+        self.assertEqual(self.store.remaining_today(123)["speech"], 1)
         self.app.bot.send_audio.assert_awaited_once()
         self.assertEqual(self.store.lookup(job["id"])["state"], "done")
         self.assertEqual(self.rpc.s3.list_objects_v2(Bucket=self.rpc.bucket)["KeyCount"], 0)
@@ -82,7 +81,7 @@ class RequestReply(unittest.IsolatedAsyncioTestCase):
         self.rpc.work(self.rpc.receive(self.rpc.requests, 0)[0])
         self.assertEqual(self.rpc.receive(self.rpc.replies, 0), [])
 
-    async def test_transient_delivery_failure_retries_without_double_charge(self):
+    async def test_transient_delivery_failure_retries_without_double_counting(self):
         from telegram.error import NetworkError
 
         job = await self.stage()
@@ -96,13 +95,13 @@ class RequestReply(unittest.IsolatedAsyncioTestCase):
         self.app.bot.send_audio.side_effect = NetworkError("offline")
         with self.assertRaises(NetworkError):
             await self.client.handle_reply(self.app, reply)
-        self.assertEqual(self.store.profile(123)[1], 100)
+        self.assertEqual(self.store.remaining_today(123)["speech"], 2)
         self.assertEqual(self.store.lookup(job["id"])["state"], "sent")
         self.rpc.sqs.change_message_visibility(QueueUrl=self.rpc.replies,
                                                ReceiptHandle=reply["ReceiptHandle"], VisibilityTimeout=0)
         self.app.bot.send_audio.side_effect = None
         await self.client.handle_reply(self.app, self.rpc.receive(self.rpc.replies, 0)[0])
-        self.assertEqual(self.store.profile(123)[1], 90)
+        self.assertEqual(self.store.remaining_today(123)["speech"], 1)
 
     async def test_model_error(self):
         job = await self.stage()
@@ -111,7 +110,7 @@ class RequestReply(unittest.IsolatedAsyncioTestCase):
             self.rpc.work(self.rpc.receive(self.rpc.requests, 0)[0])
         await self.client.handle_reply(self.app, self.rpc.receive(self.rpc.replies, 0)[0])
         self.assertEqual(self.store.lookup(job["id"])["state"], "failed")
-        self.assertEqual(self.store.profile(123)[1], 100)
+        self.assertEqual(self.store.remaining_today(123)["speech"], 2)
         self.app.bot.send_message.assert_awaited_once_with(123, "Слишком длинная запись")
 
     async def test_timeout_without_worker(self):
@@ -121,5 +120,5 @@ class RequestReply(unittest.IsolatedAsyncioTestCase):
             db.execute("UPDATE jobs SET deadline=0")
         await self.client.dispatch_pending(self.app)
         self.assertEqual(self.store.lookup(job["id"])["state"], "failed")
-        self.assertEqual(self.store.profile(123)[1], 100)
+        self.assertEqual(self.store.remaining_today(123)["speech"], 2)
         self.assertEqual(self.rpc.s3.list_objects_v2(Bucket=self.rpc.bucket)["KeyCount"], 0)

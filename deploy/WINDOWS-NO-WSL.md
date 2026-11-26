@@ -77,21 +77,26 @@ winget install --id Amazon.AWSCLI -e
 Чтобы контейнер получил только ключ воркера, создайте для него отдельный файл учётных данных:
 
 ```powershell
-$creds = Join-Path $HOME '.aws\voice-worker-credentials'
-New-Item -ItemType Directory -Force "$HOME\.aws" | Out-Null
+$creds = Join-Path $env:USERPROFILE '.aws\voice-worker-credentials'
+New-Item -ItemType Directory -Force (Split-Path -Parent $creds) | Out-Null
 $env:AWS_SHARED_CREDENTIALS_FILE = $creds
 aws configure --profile voice-worker
+aws configure list-profiles
 aws sts get-caller-identity --profile voice-worker
 ```
 
 В мастере введите Access key ID, Secret access key, регион `eu-north-1` и формат `json`. В ответе STS проверьте аккаунт `055896257478` и пользователя `voice-worker`. Файл содержит долговременный ключ. Храните его вне каталога сборки и репозитория. [Установка AWS CLI](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html)
+
+При ошибке `The config profile (voice-worker) could not be found` задайте `AWS_SHARED_CREDENTIALS_FILE` снова в текущем окне PowerShell и выполните `aws configure list-profiles`. Если `voice-worker` отсутствует, выполните `aws configure --profile voice-worker` и введите оба ключа. Compose использует файл из `%USERPROFILE%\.aws\voice-worker-credentials` при каждом запуске. [Профили и файлы AWS CLI](https://docs.aws.amazon.com/cli/latest/userguide/cli-configure-files.html)
+
+При ошибке `SignatureDoesNotMatch` проверьте источник ключей командой `aws configure list --profile voice-worker`. Для этого воркера ожидается `shared-credentials-file`. Повторите `aws configure --profile voice-worker` с Access Key ID и Secret Access Key из одной пары и повторно вызовите STS. Если исходный секрет утерян, создайте новую пару в IAM для того же пользователя. Если верная пара всё ещё даёт ошибку подписи, синхронизируйте часы в настройках даты и времени Windows. [Ошибки подписи в AWS CLI](https://docs.aws.amazon.com/cli/latest/userguide/cli-chap-troubleshooting.html)
 
 ## 5. Запустите получение заданий
 
 В PowerShell выполните команду целиком. Обратный апостроф в конце строки продолжает команду. После него не должно быть пробелов.
 
 ```powershell
-$creds = Join-Path $HOME '.aws\voice-worker-credentials'
+$creds = Join-Path $env:USERPROFILE '.aws\voice-worker-credentials'
 docker run -d --name voice-worker --restart unless-stopped `
   --mount "type=bind,source=$creds,target=/run/worker-credentials,readonly" `
   -e AWS_SHARED_CREDENTIALS_FILE=/run/worker-credentials `

@@ -40,7 +40,7 @@ def reference_wav(source: Path, target: Path) -> None:
 
 
 def duration_error(max_ms: int) -> InputError:
-    return InputError(f"Запрос превышает доступные {max_ms / 1000:g} с. Сократите материал или смените тариф.")
+    return InputError(f"Запрос превышает доступные {max_ms / 1000:g} с. Сократите материал и отправьте ещё раз.")
 
 
 def run_job(job: dict, folder: Path) -> tuple[Path, int]:
