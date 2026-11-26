@@ -1,0 +1,4 @@
+-r requirements-bot.txt
+mlx-audio==0.6.5
+mcp==1.30.0
+Pillow==12.3.0
