@@ -77,25 +77,6 @@ class ChannelChecks(unittest.IsolatedAsyncioTestCase):
         with patch("billing.time.time", return_value=cutover):
             self.assertEqual(reopened.required_channels(self.uid, at_start=True), [self.b])
 
-    async def test_purchase_and_active_subscription_exemptions(self):
-        self.publish(self.a)
-        self.store.add_promo("gift", "credits", 10)
-        self.store.redeem(self.uid, "gift")
-        self.assertEqual(self.store.required_channels(self.uid), [self.a])
-        self.store.add_promo("day", "days", 1)
-        self.store.redeem(self.uid, "day")
-        self.store.select(self.uid, "plan", "free")
-        self.assertTrue(await self.app.channels.allow(self.message, self.api))
-        self.api.get_chat_member.assert_not_awaited()
-        until = self.store.profile(self.uid)[0]["until_ts"]
-        with patch("billing.time.time", return_value=until):
-            self.assertEqual(self.store.required_channels(self.uid), [self.a])
-        for uid, product in [(5, "credits"), (6, "month")]:
-            self.store.purchase(uid, product, product)
-            self.store.select(uid, "plan", "free")
-            with patch("billing.time.time", return_value=until + 366 * 86400):
-                self.assertEqual(self.store.required_channels(uid), [])
-
     async def test_direct_requests_and_recheck_use_current_membership(self):
         self.publish(self.a, self.b)
         self.api.get_chat_member.side_effect = [SimpleNamespace(status="member"), SimpleNamespace(status="left")]
@@ -130,7 +111,7 @@ class ChannelChecks(unittest.IsolatedAsyncioTestCase):
         await self.app.receive(self.update, self.ctx)
         self.assertEqual(self.store.pending()[0]["service"], "subtitles")
 
-    async def test_start_trigger_and_purchase_while_blocked(self):
+    async def test_start_trigger_and_view_limits_while_blocked(self):
         self.publish(self.a)
         self.message.text = "/start"
         await self.app.command(self.update, self.ctx)
@@ -139,7 +120,7 @@ class ChannelChecks(unittest.IsolatedAsyncioTestCase):
         self.api.get_chat_member.return_value = SimpleNamespace(status="left")
         await self.app.command(self.update, self.ctx)
         self.assertIn("подпишитесь", self.message.reply_text.await_args.args[0])
-        self.message.text = "/buy credits"
-        self.ctx.args = ["credits"]
+        self.message.text = "/limits"
         await self.app.command(self.update, self.ctx)
-        self.assertEqual(self.store.required_channels(self.uid), [])
+        self.assertIn("Бесплатные лимиты", self.message.reply_text.await_args.args[0])
+        self.assertEqual(self.store.required_channels(self.uid), [self.a])

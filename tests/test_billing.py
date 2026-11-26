@@ -1,13 +1,16 @@
+import os
+import sqlite3
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
-from billing import DAILY_MS, InputError, Store, month_later
+from billing import InputError, Store
 
 
-class Tariffs(unittest.TestCase):
+class FreeQuotas(unittest.TestCase):
     def setUp(self):
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -20,7 +23,7 @@ class Tariffs(unittest.TestCase):
         with self.assertRaises(InputError):
             self.begin("clone", "clone")
         with self.assertRaises(InputError):
-            self.store.select(1, "voice", "ryan")
+            self.store.select_voice(1, "ryan")
         for service in ("speech", "subtitles"):
             for i in range(2):
                 job_id = f"{service}{i}"
@@ -40,52 +43,56 @@ class Tariffs(unittest.TestCase):
         self.assertIsNone(self.begin("failed"))
         self.begin("ok")
         self.store.finish("ok", 1)
-        self.assertEqual(self.store.profile(1)[1], 0)
+        self.store.finish("ok", 1)
+        self.assertEqual(self.store.remaining_today(1)["speech"], 1)
         self.assertIsNotNone(self.begin("second"))
 
-    def test_credit_rounding_and_idempotency(self):
-        for _ in range(2):
-            self.store.purchase(1, "buy:1", "credits")
-        for service, duration, cost in (("speech", 90000, 10), ("subtitles", 90001, 20), ("clone", 60001, 20)):
-            before = self.store.profile(1)[1]
-            self.begin(service, service)
-            self.store.finish(service, duration)
-            self.store.finish(service, duration)
-            self.assertEqual(self.store.profile(1)[1], before-cost)
-        self.assertEqual(self.store.profile(1)[1], 50)
-
-    def test_subscription_limits(self):
-        self.store.purchase(1, "month", "month")
-        for service, limit in DAILY_MS.items():
-            self.assertEqual(self.begin(service, service)["max_ms"], limit)
-            self.store.finish(service, limit-1)
-            job = self.begin(f"last-{service}", service)
-            self.assertEqual(job["max_ms"], 1)
-            self.store.finish(job["id"], 1)
-            with self.assertRaises(InputError):
-                self.begin(f"extra-{service}", service)
-        with self.store.transaction() as db:
-            db.execute("UPDATE accounts SET until_ts=0")
+    def test_edited_limits_apply_to_existing_users_on_restart(self):
+        self.begin("first")
+        self.store.finish("first", 2000)
+        with patch.dict(os.environ, BOT_FREE_SPEECH_PER_DAY="1", BOT_FREE_SUBTITLES_SECONDS="45",
+                        BOT_FREE_CLONE_PER_DAY="1", BOT_FREE_CLONE_SECONDS="10", BOT_FREE_VOICES="ryan"):
+            self.store = Store(self.store.path)
+        self.assertEqual(self.store.remaining_today(1), {"speech": 0, "subtitles": 2, "clone": 1})
         with self.assertRaises(InputError):
-            self.begin("expired")
-        self.assertEqual(month_later(datetime(2024, 1, 31, tzinfo=UTC)).day, 29)
-
-    def test_promos_and_discount_consumption(self):
-        self.store.add_promo("gift", "credits", 20)
-        self.store.add_promo("sale", "discount", 15)
-        self.store.add_promo("week", "days", 7)
-        self.store.redeem(1, "Gift")
+            self.begin("second")
+        clone = self.begin("clone", "clone")
+        self.assertEqual((clone["voice"], clone["max_ms"]), ("ryan", 10000))
+        self.store.finish("clone", 10000)
         with self.assertRaises(InputError):
-            self.store.redeem(1, "GIFT")
-        self.store.redeem(2, "GIFT")
-        self.store.redeem(1, "WEEK")
-        until = self.store.profile(1)[0]["until_ts"]
-        self.store.redeem(1, "SALE")
-        self.assertEqual(self.store.purchase(1, "month", "month"), 255)
-        self.assertEqual(self.store.purchase(1, "month", "month"), 255)
-        self.assertGreater(self.store.profile(1)[0]["until_ts"], until)
-        self.assertEqual(self.store.purchase(1, "pack", "credits"), 100)
-        self.assertEqual(self.store.profile(1)[1], 120)
+            self.begin("another", "clone")
+        self.assertEqual(self.begin("video", "subtitles")["max_ms"], 45000)
+
+    def test_legacy_subscription_cannot_increase_limits_or_bypass_channels(self):
+        path = self.store.path.with_name("legacy.db")
+        with closing(sqlite3.connect(path)) as db:
+            db.executescript("""
+                CREATE TABLE accounts(uid INTEGER PRIMARY KEY, plan TEXT, until_ts INTEGER, discount INTEGER,
+                                      voice TEXT, clone_mode INTEGER, sample TEXT);
+                INSERT INTO accounts VALUES (1,'subscription',9999999999,25,'ryan',1,'file-id');
+                CREATE TABLE purchases(operation TEXT PRIMARY KEY, uid INTEGER, product TEXT, price INTEGER, discount INTEGER);
+                INSERT INTO purchases VALUES ('old',1,'month',300,0);
+            """)
+        self.store = Store(path)
+        self.assertEqual(self.store.profile(1), {"voice": "vivian", "clone_mode": False, "sample": None})
+        self.store.publish_channels(None, False, [{"id": -1001}])
+        self.assertEqual(self.store.required_channels(1), [{"id": -1001}])
+        with self.assertRaises(InputError):
+            self.begin("clone", "clone")
+        for job_id in ("one", "two"):
+            job = self.begin(job_id)
+            self.assertEqual((job["plan"], job["voice"], job["max_ms"]), ("free", "vivian", 30000))
+            self.store.finish(job_id, 1000)
+        with self.assertRaises(InputError):
+            self.begin("three")
+
+    def test_invalid_configuration(self):
+        for name, value in [("BOT_FREE_VOICES", ""), ("BOT_FREE_VOICES", "unknown"),
+                            ("BOT_FREE_SPEECH_PER_DAY", "-1"), ("BOT_FREE_SUBTITLES_SECONDS", "0"),
+                            ("BOT_FREE_CLONE_PER_DAY", "oops")]:
+            with self.subTest(name=name, value=value), patch.dict(os.environ, {name: value}):
+                with self.assertRaisesRegex(ValueError, name):
+                    Store(self.store.path)
 
     def test_simultaneous_jobs_for_one_account(self):
         def accept(i):
